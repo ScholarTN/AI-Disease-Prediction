@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<application-state>
+  <context id="">
+    <application id="onlyoffice-desktopeditors_onlyoffice-desktopeditors.desktop" score="842.5" last-seen="1744187345"/>
+    <application id="pavucontrol.desktop" score="11" last-seen="1744224865"/>
+    <application id="org.gnome.eog.desktop" score="183.74609375" last-seen="1744466296"/>
+    <application id="org.gnome.Nautilus.desktop" score="849.28149509429932" last-seen="1744692673"/>
+    <application id="org.gnome.Totem.desktop" score="0" last-seen="1744483855"/>
+    <application id="google-chrome.desktop" score="2752.25" last-seen="1744695759"/>
+    <application id="brave-hnpfjngllnobngcgfapefoaidbinmjnm-Default.desktop" score="150" last-seen="1744694414"/>
+    <application id="code_code.desktop" score="6468.875" last-seen="1744697864"/>
+    <application id="org.gnome.Terminal.desktop" score="2985.76953125" last-seen="1744613204"/>
+    <application id="brave-browser.desktop" score="15759" last-seen="1744697800"/>
+    <application id="update-manager.desktop" score="166.27536129951477" last-seen="1744174355"/>
+    <application id="org.gnome.Extensions.desktop" score="195.25" last-seen="1744689361"/>
+    <application id="xdg-desktop-portal-gnome.desktop" score="0.5" last-seen="1744608292"/>
+    <application id="org.gnome.Settings.desktop" score="84" last-seen="1744176875"/>
+  </context>
+</application-state>
