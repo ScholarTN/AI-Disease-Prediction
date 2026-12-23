@@ -11,7 +11,9 @@ def generate_suggestion(risk_level, risk_score, glucose, bmi, blood_pressure, fa
     suggestions.append(risk_messages.get(risk_level, "Risk assessment completed."))
     
     # Glucose level suggestions
-    if glucose >= 140:
+    if glucose >= 200:
+        suggestions.append(f"Your glucose level ({glucose} mg/dL) is in the range used to diagnose diabetes. See a doctor promptly for a confirmed test, whatever your overall score.")
+    elif glucose >= 140:
         suggestions.append(f"Your glucose level ({glucose} mg/dL) is high. Reduce sugar intake.")
     elif glucose >= 100:
         suggestions.append(f"Your glucose level ({glucose} mg/dL) is elevated. Monitor your sugar consumption.")

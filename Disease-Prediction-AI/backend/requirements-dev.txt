@@ -1,0 +1,7 @@
+-r requirements.txt
+pytest
+mongomock
+# only for train_model.py
+pandas
+scikit-learn
+joblib

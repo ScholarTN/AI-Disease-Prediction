@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: healthai
+    runtime: python
+    plan: free
+    rootDir: Disease-Prediction-AI/backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 2 --threads 8 --bind 0.0.0.0:$PORT
+    healthCheckPath: /health
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        generateValue: true

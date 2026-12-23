@@ -1,0 +1,17 @@
+{
+  "name": "healthai-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "sync": "node build-web.js && cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.7.2",
+    "@capacitor/core": "^8.7.2",
+    "@capacitor/filesystem": "^8.1.7",
+    "@capacitor/share": "^8.0.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.7.2"
+  }
+}
