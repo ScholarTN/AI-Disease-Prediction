@@ -2,14 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https:">
   <title>Diabetes Health Predictor</title>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+  <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css">
   <link rel="stylesheet" href="style.css">
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icons/icon-192.png">
   <meta name="theme-color" content="#1976d2">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="vendor/chart.umd.js"></script>
 </head>
 <body>
   
@@ -62,7 +63,7 @@
     
     <div class="input-field">
       <i class="fas fa-lock"></i>
-      <input type="password" id="login-password" placeholder=" " required>
+      <input type="password" autocomplete="current-password" id="login-password" placeholder=" " required>
       <label>Password</label>
       <div class="underline"></div>
     </div>
@@ -82,10 +83,7 @@
   
   <div class="auth-footer">
     <p>Don't have an account? <a href="#" id="show-register">Register here</a></p>
-    <div class="security-badge">
-      <i class="fas fa-shield-alt"></i>
-      <span>HIPAA Compliant</span>
-    </div>
+    <p><a href="#" id="login-back">Back to portal selection</a></p>
   </div>
 </section>
 
@@ -137,7 +135,7 @@
     
     <div class="input-field">
       <i class="fas fa-lock"></i>
-      <input type="password" id="register-patient-password" placeholder=" " required>
+      <input type="password" id="register-patient-password" placeholder=" " required minlength="8" autocomplete="new-password">
       <label>Password</label>
       <div class="underline"></div>
     </div>
@@ -173,7 +171,7 @@
     
     <div class="input-field">
       <i class="fas fa-lock"></i>
-      <input type="password" id="register-doctor-password" placeholder=" " required>
+      <input type="password" id="register-doctor-password" placeholder=" " required minlength="8" autocomplete="new-password">
       <label>Password</label>
       <div class="underline"></div>
     </div>
@@ -182,6 +180,13 @@
       <i class="fas fa-id-card"></i>
       <input type="text" id="register-doctor-workid" placeholder=" " required>
       <label>Work ID</label>
+      <div class="underline"></div>
+    </div>
+    
+    <div class="input-field">
+      <i class="fas fa-key"></i>
+      <input type="password" id="register-doctor-invite" placeholder=" " required>
+      <label>Invite code (from the administrator)</label>
       <div class="underline"></div>
     </div>
     
@@ -244,7 +249,7 @@
   <!-- Direct BMI Input -->
   <div class="input-group">
     <label for="bmi">Or enter BMI directly</label>
-    <input type="number" id="bmi" step="0.1" placeholder="BMI will auto-calculate" min="10" max="50">
+    <input type="number" id="bmi" step="0.1" placeholder="BMI will auto-calculate" min="5" max="100">
     <div id="bmi-guide" class="hint-text"></div>
   </div>
 
@@ -252,11 +257,11 @@
   <div class="form-row">
     <div class="input-group">
       <label for="glucose">Glucose (mg/dL)</label>
-      <input type="number" id="glucose" placeholder="Normal < 100" required min="50" max="300">
+      <input type="number" id="glucose" placeholder="Normal < 100" required min="20" max="1000">
     </div>
     <div class="input-group">
-      <label for="blood_pressure">Blood Pressure (mmHg)</label>
-      <input type="number" id="blood_pressure" placeholder="Normal < 120" required min="50" max="200">
+      <label for="blood_pressure">Blood Pressure, top number (mmHg)</label>
+      <input type="number" id="blood_pressure" placeholder="Normal < 120" required min="40" max="300">
     </div>
   </div>
 
@@ -281,6 +286,7 @@
       </div>
       <div id="user-logs"></div>
       <button id="user-logout" class="btn-secondary">Logout</button>
+      <button id="delete-account" class="btn-danger-link">Delete my account and records</button>
     </section>
 
     <!-- Doctor Dashboard -->
@@ -318,6 +324,7 @@
     </section>
   </div>
 
+  <script src="config.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

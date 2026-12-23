@@ -5,7 +5,7 @@ import joblib
 import os
 
 # Load the CSV
-df = pd.read_csv("/home/scholar/Documents/DOCS/Projects101/Projects/Disease-Prediction-AI/backend/health_data.csv")
+df = pd.read_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "health_data.csv"))
 
 # Check for nulls
 if df.isnull().sum().sum() > 0:

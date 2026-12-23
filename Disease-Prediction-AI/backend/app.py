@@ -1,349 +1,401 @@
-# Add this at the top of your app.py file, before the app instantiation
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
-from pymongo import MongoClient
-from werkzeug.security import generate_password_hash, check_password_hash
-from datetime import datetime
-import joblib
-import uuid
+"""HealthAI API. Also serves the web app in ../frontend, so one deploy covers both."""
 import csv
+import hashlib
+import hmac
 import os
-from fpdf import FPDF
-from io import BytesIO
-from flask import Flask, request, jsonify, send_file, make_response
-from report_generator import generate_pdf
+import re
+import secrets
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 from io import StringIO
+
+import click
+from flask import Flask, g, jsonify, make_response, request
+from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from report_generator import generate_pdf
 from suggestions import generate_suggestion
 
-app = Flask(__name__)
-# Enhanced CORS configuration to allow requests from the frontend
-CORS(app, supports_credentials=True, resources={r"/*": {"origins": ["http://127.0.0.1:5051", "http://localhost:5051"]}})
+FRONTEND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")
+SESSION_DAYS = 7
+MIN_PASSWORD_LENGTH = 8
+HIGH_RISK = ["high", "very high"]
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 
-# Rest of your code remains unchanged
+# Origins the Capacitor app runs from (Android, iOS), plus local development.
+DEFAULT_ORIGINS = "https://localhost,capacitor://localhost,http://127.0.0.1:5051,http://localhost:5051"
 
-# MongoDB Atlas Connection
-client = MongoClient("REMOVED-USE-MONGODB_URI-ENV-VAR")
-db = client["Diabetes_App"]
+app = Flask(__name__, static_folder=FRONTEND_DIR, static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+CORS(app, origins=os.environ.get("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(","))
+limiter = Limiter(get_remote_address, app=app, storage_uri="memory://")
+
+mongo_uri = os.environ.get("MONGODB_URI")
+if not mongo_uri:
+    raise RuntimeError("Set the MONGODB_URI environment variable (see .env.example)")
+db = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)[os.environ.get("MONGODB_DB", "Diabetes_App")]
 users_collection = db["users"]
 predictions_collection = db["predictions"]
+sessions_collection = db["sessions"]
 
-# Load trained model
-model = joblib.load("/home/scholar/Documents/DOCS/Projects101/Projects/Disease-Prediction-AI/diabetes_model.pkl")
+try:
+    sessions_collection.create_index("expires_at", expireAfterSeconds=0)
+    sessions_collection.create_index("token_hash")
+    users_collection.create_index("email", unique=True)
+except PyMongoError as e:
+    app.logger.warning("Could not create indexes: %s", e)
 
-@app.route("/register", methods=["POST"])
+
+class ApiError(Exception):
+    def __init__(self, message, status=400):
+        self.message, self.status = message, status
+
+
+@app.errorhandler(ApiError)
+def handle_api_error(e):
+    return jsonify({"status": "error", "message": e.message}), e.status
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(e):
+    message = "Too many attempts. Please wait and try again." if e.code == 429 else e.description
+    return jsonify({"status": "error", "message": message}), e.code
+
+
+@app.errorhandler(Exception)
+def handle_unexpected(e):
+    app.logger.exception("Unhandled error")  # details stay in the server log
+    return jsonify({"status": "error", "message": "Something went wrong. Please try again."}), 500
+
+
+@app.after_request
+def security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def hash_token(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def json_body():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise ApiError("Invalid request")
+    return data
+
+
+def text(data, key, max_length=200):
+    """Return a string field. Rejecting non-strings blocks MongoDB operator injection."""
+    value = data.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > max_length:
+        raise ApiError(f"Invalid {key}")
+    return value
+
+
+def number(data, key, low, high, required=True):
+    value = data.get(key)
+    if value in (None, "") or (not required and value in (0, "0")):
+        if required:
+            raise ApiError(f"Missing required field: {key}")
+        return 0.0
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ApiError(f"{key} must be a number")
+    if not low <= value <= high:  # also rejects NaN
+        raise ApiError(f"{key} must be between {low} and {high}")
+    return value
+
+
+def find_user(email):
+    # Accounts created before emails were lower-cased may contain capitals.
+    return users_collection.find_one({"email": {"$in": [email, email.lower()]}})
+
+
+def require_auth(role=None):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            header = request.headers.get("Authorization", "")
+            token = header[7:] if header.startswith("Bearer ") else ""
+            session = token and sessions_collection.find_one(
+                {"token_hash": hash_token(token), "expires_at": {"$gt": now()}})
+            user = session and users_collection.find_one({"email": session["email"]})
+            if not user:
+                raise ApiError("Please log in again", 401)
+            if role and user["role"] != role:
+                raise ApiError("Unauthorized", 403)
+            if user["role"] == "doctor" and not user.get("verified"):
+                raise ApiError("This doctor account has not been verified", 403)
+            g.user, g.token_hash = user, session["token_hash"]
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
+
+
+@app.get("/health")
+def health():
+    return jsonify({"status": "ok"})
+
+
+@app.post("/register")
+@limiter.limit("60 per hour")
 def register():
-    data = request.get_json()
-    email = data.get("email")
-    password = data.get("password")
-    role = data.get("role", "user")
-    work_id = data.get("workId") if role == "doctor" else None
+    data = json_body()
+    email = text(data, "email").strip().lower()
+    password = text(data, "password")
+    role = text(data, "role") or "user"
 
-    if users_collection.find_one({"email": email}):
-        return jsonify({"status": "error", "message": "User already exists"}), 400
+    if not EMAIL_RE.match(email):
+        raise ApiError("Please enter a valid email address")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ApiError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+    if role not in ("user", "doctor"):
+        raise ApiError("Invalid role")
 
-    hashed_password = generate_password_hash(password)
-    user_data = {
-        "email": email,
-        "password": hashed_password,
-        "role": role,
-        "token": str(uuid.uuid4())
-    }
-    
+    user = {"email": email, "role": role, "created_at": now()}
     if role == "doctor":
+        # Doctors can read every patient's records, so sign-up needs a code from the owner.
+        expected = os.environ.get("DOCTOR_INVITE_CODE", "")
+        invite = text(data, "inviteCode")
+        if not expected or not hmac.compare_digest(invite.encode(), expected.encode()):
+            raise ApiError("Invalid doctor invite code", 403)
+        work_id = text(data, "workId").strip()
         if not work_id:
-            return jsonify({"status": "error", "message": "Work ID is required for doctors"}), 400
-        
-        # Check if work ID is already registered
-        existing_doctor = users_collection.find_one({"work_id": work_id})
-        if existing_doctor:
-            return jsonify({"status": "error", "message": "Work ID already registered"}), 400
-            
-        user_data["work_id"] = work_id
-    
-    users_collection.insert_one(user_data)
+            raise ApiError("Work ID is required for doctors")
+        if users_collection.find_one({"work_id": work_id}):
+            raise ApiError("Work ID already registered")
+        user.update(work_id=work_id, verified=True)
+
+    if find_user(email):
+        raise ApiError("User already exists")
+    user["password"] = generate_password_hash(password)
+    try:
+        users_collection.insert_one(user)
+    except DuplicateKeyError:
+        raise ApiError("User already exists")
     return jsonify({"status": "success", "message": "User registered successfully"})
 
-@app.route("/login", methods=["POST"])
+
+def login_key():
+    data = request.get_json(silent=True)
+    email = data.get("email") if isinstance(data, dict) else ""
+    return "login:" + str(email).strip().lower()[:200]
+
+
+@app.post("/login")
+@limiter.limit("10 per 15 minutes", key_func=login_key)
 def login():
-    try:
-        data = request.get_json()
-        print("Login request data:", data)
-        
-        email = data.get("email")
-        password = data.get("password")
-        work_id = data.get("workId")
-        requested_role = data.get("role")
+    data = json_body()
+    user = find_user(text(data, "email").strip())
+    # One message for every failure, so the form does not reveal who has an account.
+    if not user or not check_password_hash(user["password"], text(data, "password")):
+        raise ApiError("Incorrect email or password", 401)
+    if text(data, "role") == "doctor" and user["role"] != "doctor":
+        raise ApiError("Please use the patient portal", 403)
+    if user["role"] == "doctor":
+        if not user.get("verified"):
+            raise ApiError("This doctor account has not been verified", 403)
+        if text(data, "workId").strip() != user.get("work_id"):
+            raise ApiError("Please log in through the doctor portal with your work ID", 401)
 
-        # Basic validation
-        if not email or not password:
-            return jsonify({"status": "error", "message": "Email and password are required"}), 400
-
-        user = users_collection.find_one({"email": email})
-        if not user:
-            return jsonify({"status": "error", "message": "User not found"}), 404
-
-        # Check password
-        if not check_password_hash(user["password"], password):
-            return jsonify({"status": "error", "message": "Invalid password"}), 401
-
-        # Only enforce role check for doctors
-        if requested_role == "doctor" and user["role"] != "doctor":
-            return jsonify({
-                "status": "error", 
-                "message": "Please use the patient portal"
-            }), 403
-
-        # Doctor-specific checks
-        if user["role"] == "doctor":
-            if "work_id" not in user:
-                return jsonify({"status": "error", "message": "Invalid doctor account"}), 403
-            
-            if work_id and work_id != user["work_id"]:
-                return jsonify({"status": "error", "message": "Invalid work ID"}), 401
-
-        # Update last login time
-        users_collection.update_one(
-            {"email": email},
-            {"$set": {"last_login": datetime.utcnow()}}
-        )
-
-        return jsonify({
-            "status": "success",
-            "token": user["token"],
-            "role": user["role"],
-            "email": user["email"],
-            "message": "Login successful"
-        })
-
-    except Exception as e:
-        print("Login error:", str(e))
-        return jsonify({"status": "error", "message": f"Login error: {str(e)}"}), 500
-    
-@app.route("/predict", methods=["POST"])
-def predict():
-    data = request.get_json()
-    token = data.get("token")
-    user = users_collection.find_one({"token": token})
-
-    if not user or user["role"] != "user":
-        return jsonify({"status": "error", "message": "Unauthorized"}), 403
-
-    try:
-        # Validate required fields
-        required_fields = ['age', 'gender', 'glucose', 'blood_pressure', 'family_history']
-        for field in required_fields:
-            if field not in data or not data[field]:
-                return jsonify({"status": "error", "message": f"Missing required field: {field}"}), 400
-
-        # Get input data with proper defaults
-        input_data = {
-            "age": int(data.get("age", 0)),
-            "gender": data.get("gender"),
-            "is_pregnant": int(data.get("is_pregnant", 0)) if data.get("gender") == "female" else 0,
-            "height": float(data.get("height", 0)),
-            "weight": float(data.get("weight", 0)),
-            "bmi": float(data.get("bmi", 0)),
-            "glucose": float(data.get("glucose", 0)),
-            "blood_pressure": float(data.get("blood_pressure", 0)),
-            "family_history": int(data.get("family_history", 0))
-        }
-
-        # Calculate BMI if not provided but height/weight are
-        if input_data["bmi"] <= 0 and input_data["height"] > 0 and input_data["weight"] > 0:
-            input_data["bmi"] = input_data["weight"] / ((input_data["height"]/100) ** 2)
-
-        # Validate BMI
-        if input_data["bmi"] <= 0:
-            return jsonify({"status": "error", "message": "Please provide BMI or height/weight"}), 400
-
-        # Enhanced Risk Calculation (0-100%)
-        risk_score = 5  # Base minimum risk
-
-        # Glucose (0-25 points)
-        if input_data["glucose"] >= 200: risk_score += 25
-        elif input_data["glucose"] >= 140: risk_score += 15
-        elif input_data["glucose"] >= 100: risk_score += 5
-
-        # BMI (0-20 points)
-        if input_data["age"] >= 18:
-            if input_data["age"] < 65:  # Adults
-                if input_data["bmi"] >= 30: risk_score += 20
-                elif input_data["bmi"] >= 25: risk_score += 10
-                elif input_data["bmi"] < 18.5: risk_score += 5
-            else:  # Seniors (65+)
-                if input_data["bmi"] >= 27: risk_score += 15
-                elif input_data["bmi"] < 23: risk_score += 5
-
-        # Blood Pressure (0-20 points)
-        if input_data["blood_pressure"] >= 140: risk_score += 20
-        elif input_data["blood_pressure"] >= 130: risk_score += 10
-        elif input_data["blood_pressure"] >= 120: risk_score += 5
-
-        # Other factors
-        risk_score += 10 if input_data["family_history"] else 0
-        risk_score += 10 if input_data["is_pregnant"] else 0
-        risk_score += 5 if input_data["age"] > 45 else 0
-
-        # Cap at 100% and determine level
-        risk_score = min(risk_score, 100)
-        risk_level = "low"
-        if risk_score >= 75: risk_level = "very high"
-        elif risk_score >= 50: risk_level = "high"
-        elif risk_score >= 25: risk_level = "medium"
-
-        # Generate suggestion
-        suggestion = generate_suggestion(
-            risk_level, risk_score, input_data["glucose"], input_data["bmi"],
-            input_data["blood_pressure"], input_data["family_history"],
-            input_data["is_pregnant"], input_data["age"]
-        )
-
-        # Save prediction
-        predictions_collection.insert_one({
-            "email": user["email"],
-            **input_data,
-            "prediction": risk_level,
-            "risk_score": risk_score,
-            "suggestion": suggestion,
-            "timestamp": datetime.utcnow()
-        })
-
-        return jsonify({
-            "status": "success",
-            "prediction": risk_level,
-            "risk_score": risk_score,
-            "suggestion": suggestion,
-            "bmi": input_data["bmi"]
-        })
-
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 400
-
-@app.route("/logs", methods=["GET"])
-def logs():
-    token = request.args.get("token")
-    user = users_collection.find_one({"token": token})
-
-    if not user:
-        return jsonify({"status": "error", "message": "Invalid token"}), 403
-
-    user_logs = list(predictions_collection.find(
-        {"email": user["email"]},
-        {"_id": 0, "email": 0}
-    ).sort("timestamp", -1).limit(10))
-
-    return jsonify({"status": "success", "logs": user_logs})
-
-@app.route("/all-records", methods=["GET"])
-def all_records():
-    token = request.args.get("token")
-    user = users_collection.find_one({"token": token})
-
-    if not user or user["role"] != "doctor":
-        return jsonify({"status": "error", "message": "Unauthorized"}), 403
-
-    records = list(predictions_collection.find(
-        {},
-        {"_id": 0}
-    ).sort("timestamp", -1).limit(50))
-
-    return jsonify({"status": "success", "records": records})
-
-@app.route("/admin-summary", methods=["GET"])
-def admin_summary():
-    token = request.args.get("token")
-    user = users_collection.find_one({"token": token})
-
-    if not user or user["role"] != "doctor":
-        return jsonify({"status": "error", "message": "Unauthorized"}), 403
-
-    total_users = users_collection.count_documents({})
-    total_predictions = predictions_collection.count_documents({})
-    diabetic_cases = predictions_collection.count_documents({"prediction": 1})
-    non_diabetic_cases = total_predictions - diabetic_cases
-
-    return jsonify({
-        "status": "success",
-        "summary": {
-            "total_users": total_users,
-            "total_predictions": total_predictions,
-            "diabetic_cases": diabetic_cases,
-            "non_diabetic_cases": non_diabetic_cases
-        }
+    token = secrets.token_urlsafe(32)
+    sessions_collection.insert_one({
+        "token_hash": hash_token(token),
+        "email": user["email"],
+        "expires_at": now() + timedelta(days=SESSION_DAYS),
     })
+    # Older versions stored a permanent plain-text token on the user; drop it.
+    users_collection.update_one(
+        {"_id": user["_id"]}, {"$set": {"last_login": now()}, "$unset": {"token": ""}})
+    return jsonify({"status": "success", "token": token, "role": user["role"],
+                    "email": user["email"], "message": "Login successful"})
 
 
-@app.route("/download", methods=["GET"])
+@app.post("/logout")
+@require_auth()
+def logout():
+    sessions_collection.delete_one({"token_hash": g.token_hash})
+    return jsonify({"status": "success"})
+
+
+@app.delete("/account")
+@require_auth()
+def delete_account():
+    email = g.user["email"]
+    predictions_collection.delete_many({"email": email})
+    sessions_collection.delete_many({"email": email})
+    users_collection.delete_one({"email": email})
+    return jsonify({"status": "success", "message": "Your account and records were deleted"})
+
+
+def calculate_risk(d):
+    """Rule-based points score. It is not a probability and not a medical diagnosis."""
+    score = 5
+
+    if d["glucose"] >= 200: score += 25
+    elif d["glucose"] >= 140: score += 15
+    elif d["glucose"] >= 100: score += 5
+
+    if 18 <= d["age"] < 65:
+        if d["bmi"] >= 30: score += 20
+        elif d["bmi"] >= 25: score += 10
+        elif d["bmi"] < 18.5: score += 5
+    elif d["age"] >= 65:
+        if d["bmi"] >= 27: score += 15
+        elif d["bmi"] < 23: score += 5
+
+    if d["blood_pressure"] >= 140: score += 20
+    elif d["blood_pressure"] >= 130: score += 10
+    elif d["blood_pressure"] >= 120: score += 5
+
+    if d["family_history"]: score += 10
+    if d["is_pregnant"]: score += 10
+    if d["age"] > 45: score += 5
+
+    if score >= 75: return score, "very high"
+    if score >= 50: return score, "high"
+    if score >= 25: return score, "medium"
+    return score, "low"
+
+
+@app.post("/predict")
+@require_auth("user")
+def predict():
+    data = json_body()
+    gender = text(data, "gender")
+    if gender not in ("male", "female"):
+        raise ApiError("Missing required field: gender")
+
+    d = {
+        "age": int(number(data, "age", 1, 120)),
+        "gender": gender,
+        "is_pregnant": int(number(data, "is_pregnant", 0, 1, False)) if gender == "female" else 0,
+        "height": number(data, "height", 50, 250, False),
+        "weight": number(data, "weight", 2, 400, False),
+        "bmi": number(data, "bmi", 5, 100, False),
+        "glucose": number(data, "glucose", 20, 1000),
+        "blood_pressure": number(data, "blood_pressure", 40, 300),
+        "family_history": int(number(data, "family_history", 0, 1)),
+    }
+    if not d["bmi"] and d["height"] and d["weight"]:
+        d["bmi"] = round(d["weight"] / (d["height"] / 100) ** 2, 1)
+    if not d["bmi"]:
+        raise ApiError("Please provide BMI or height/weight")
+
+    score, level = calculate_risk(d)
+    suggestion = generate_suggestion(level, score, d["glucose"], d["bmi"], d["blood_pressure"],
+                                     d["family_history"], d["is_pregnant"], d["age"])
+    predictions_collection.insert_one({
+        "email": g.user["email"], **d, "prediction": level, "risk_score": score,
+        "suggestion": suggestion, "timestamp": now(),
+    })
+    return jsonify({"status": "success", "prediction": level, "risk_score": score,
+                    "suggestion": suggestion, "bmi": d["bmi"]})
+
+
+@app.get("/logs")
+@require_auth()
+def logs():
+    found = predictions_collection.find({"email": g.user["email"]}, {"_id": 0, "email": 0})
+    return jsonify({"status": "success", "logs": list(found.sort("timestamp", -1).limit(10))})
+
+
+@app.get("/all-records")
+@require_auth("doctor")
+def all_records():
+    found = predictions_collection.find({}, {"_id": 0})
+    return jsonify({"status": "success", "records": list(found.sort("timestamp", -1).limit(50))})
+
+
+@app.get("/admin-summary")
+@require_auth("doctor")
+def admin_summary():
+    total = predictions_collection.count_documents({})
+    # Records from the first version stored 1 / 0 instead of a level name.
+    high = predictions_collection.count_documents({"prediction": {"$in": HIGH_RISK + [1]}})
+    return jsonify({"status": "success", "summary": {
+        "total_users": users_collection.count_documents({"role": "user"}),
+        "total_predictions": total,
+        "high_risk_cases": high,
+        "other_cases": total - high,
+    }})
+
+
+def risk_label(value):
+    if isinstance(value, str):
+        return value.capitalize() + " Risk"
+    return "High Risk" if value == 1 else "Low Risk"
+
+
+def csv_safe(value):
+    """Stop spreadsheets from running a cell as a formula."""
+    return "'" + value if isinstance(value, str) and value[:1] in "=+-@\t\r" and value else value
+
+
+@app.get("/download")
+@require_auth("doctor")
 def download():
-    token = request.args.get("token")
     report_type = request.args.get("type", "csv")
+    if report_type not in ("csv", "pdf"):
+        raise ApiError("Invalid report type")
 
-    user = users_collection.find_one({"token": token})
-    if not user or user["role"] != "doctor":
-        return jsonify({"status": "error", "message": "Unauthorized"}), 403
+    fields = ["email", "age", "gender", "bmi", "glucose", "blood_pressure", "family_history",
+              "prediction", "risk_score", "suggestion", "timestamp"]
+    rows = []
+    for record in predictions_collection.find({}, {"_id": 0}).sort("timestamp", -1):
+        row = {f: record.get(f, "") for f in fields}
+        row["family_history"] = "Yes" if row["family_history"] else "No"
+        row["prediction"] = risk_label(row["prediction"])
+        if isinstance(row["timestamp"], datetime):
+            row["timestamp"] = row["timestamp"].strftime("%Y-%m-%d %H:%M:%S UTC")
+        rows.append(row)
+    if not rows:
+        raise ApiError("No records found", 404)
 
-    try:
-        # Define our expected output fields and defaults
-        output_fields = [
-            'email', 'age', 'bmi', 'glucose', 'blood_pressure',
-            'family_history', 'gender', 'prediction', 'suggestion', 'timestamp'
-        ]
-        
-        # Get raw records from MongoDB
-        raw_records = list(predictions_collection.find({}, {"_id": 0}))
-        
-        if not raw_records:
-            return jsonify({"status": "error", "message": "No records found"}), 404
+    if report_type == "pdf":
+        response = make_response(generate_pdf(rows))
+        response.headers["Content-Type"] = "application/pdf"
+    else:
+        output = StringIO()
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows({k: csv_safe(v) for k, v in row.items()} for row in rows)
+        response = make_response(output.getvalue())
+        response.headers["Content-Type"] = "text/csv; charset=utf-8"
+    response.headers["Content-Disposition"] = f"attachment; filename=diabetes_records.{report_type}"
+    return response
 
-        if report_type == "csv":
-            # Process each record to include only our desired fields
-            processed_records = []
-            for record in raw_records:
-                # Create new record with only the fields we want
-                clean_record = {
-                    field: record.get(field, None)  # Returns None if field doesn't exist
-                    for field in output_fields
-                }
-                
-                # Convert special fields
-                clean_record['family_history'] = 'Yes' if clean_record.get('family_history') else 'No'
-                clean_record['gender'] = 'Male' if clean_record.get('gender') == 1 else 'Female'
-                clean_record['prediction'] = 'High Risk' if clean_record.get('prediction') == 1 else 'Low Risk'
-                
-                # Format timestamp
-                if isinstance(clean_record.get('timestamp'), datetime):
-                    clean_record['timestamp'] = clean_record['timestamp'].strftime("%Y-%m-%d %H:%M:%S")
-                elif clean_record.get('timestamp') is None:
-                    clean_record['timestamp'] = 'Unknown date'
-                
-                processed_records.append(clean_record)
 
-            # Generate CSV
-            output = StringIO()
-            writer = csv.DictWriter(output, fieldnames=output_fields)
-            
-            writer.writeheader()
-            writer.writerows(processed_records)
-            
-            response = make_response(output.getvalue())
-            response.headers["Content-Disposition"] = "attachment; filename=diabetes_records.csv"
-            response.headers["Content-type"] = "text/csv"
-            return response
+@app.cli.command("verify-doctor")
+@click.argument("email")
+def verify_doctor(email):
+    """Approve a doctor account that was created before invite codes existed."""
+    result = users_collection.update_one({"email": email, "role": "doctor"}, {"$set": {"verified": True}})
+    click.echo("Verified" if result.matched_count else "No doctor account with that email")
 
-        elif report_type == "pdf":
-            pdf_bytes = generate_pdf(raw_records)
-            response = make_response(pdf_bytes)
-            response.headers["Content-Disposition"] = "attachment; filename=diabetes_records.pdf"
-            response.headers["Content-type"] = "application/pdf"
-            return response
-
-    except Exception as e:
-        app.logger.error(f"Report generation failed: {str(e)}")
-        return jsonify({"status": "error", "message": f"Report generation failed: {str(e)}"}), 500
-
-    return jsonify({"status": "error", "message": "Invalid report type"}), 400
 
 if __name__ == "__main__":
-    if not os.path.exists("reports"):
-        os.makedirs("reports")
-    app.run(debug=True, port=5050)
+    app.run(port=int(os.environ.get("PORT", 5050)))

@@ -1,12 +1,51 @@
-// Add these debug logs at the top of your app.js file
-console.log("App initializing...");
+
+// Server address. Empty on the website (same server); the phone app sets it at build
+// time in config.js, or asks for it on first launch.
+const isNative = !!window.Capacitor?.isNativePlatform?.();
+let apiBase = window.HEALTHAI_API_BASE || localStorage.getItem("apiBase") || "";
+
+function askForServer() {
+  const answer = prompt("Enter your HealthAI server address (https://...)", "https://");
+  try {
+    const url = new URL(answer);
+    if (url.protocol !== "https:") throw new Error("not https");
+    apiBase = url.origin;
+    localStorage.setItem("apiBase", apiBase);
+  } catch {
+    throw new Error("A valid https:// server address is needed to continue.");
+  }
+}
+
+function api(path, options = {}) {
+  if (isNative && !apiBase) askForServer();
+  const headers = { ...options.headers };
+  const token = localStorage.getItem("userToken");
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (options.body) headers["Content-Type"] = "application/json";
+  return fetch(apiBase + path, { ...options, headers });
+}
+
+// Anything from the server goes through this before being placed in HTML.
+function esc(value) {
+  const div = document.createElement("div");
+  div.textContent = value ?? "";
+  return div.innerHTML.replace(/"/g, "&quot;");
+}
+
+// Records from the first version stored 1 / 0 instead of a level name.
+function riskLevel(prediction) {
+  if (typeof prediction === "string") return prediction;
+  return prediction === 1 ? "high" : "low";
+}
+const riskTitle = (level) => level.charAt(0).toUpperCase() + level.slice(1) + " Risk";
+const riskClass = (level) =>
+  level === "low" ? "low-risk" : level === "medium" ? "medium-risk" : "high-risk";
 
 // Chart variables at the top
 let riskChart = null;
 let doctorChart = null;
 
 document.addEventListener("DOMContentLoaded", function () {
-  console.log("DOM fully loaded");
   
   // DOM Elements
   const roleSelection = document.getElementById("role-selection");
@@ -34,41 +73,26 @@ document.addEventListener("DOMContentLoaded", function () {
   const downloadPDF = document.getElementById("download-pdf");
 
   // App State
-  let currentToken = null;
   let currentRole = null;
   let currentEmail = null;
 
   // Debug element existence
-  console.log("User dashboard exists:", !!userDashboard);
-  console.log("Login form exists:", !!loginForm);
-  console.log("Predict form exists:", !!predictForm);
-
-  // Initialize
-  initCharts();
 
   // Event Listeners
-  selectUserBtn.addEventListener("click", () => {
-    console.log("User role selected");
-    currentRole = "user";
+  function showLogin(role) {
+    currentRole = role;
+    const isDoctor = role === "doctor";
     roleSelection.style.display = "none";
     loginForm.style.display = "block";
-    
-    // Remove required attribute from work ID field for patients
-    const workIdInput = document.getElementById("login-workid");
-    workIdInput.required = false;
-    loginWorkIdField.style.display = "none";
-  });
-
-  selectDoctorBtn.addEventListener("click", () => {
-    console.log("Doctor role selected");
-    currentRole = "doctor";
-    roleSelection.style.display = "none";
-    loginForm.style.display = "block";
-    
-    // Set required attribute for work ID field for doctors
-    const workIdInput = document.getElementById("login-workid");
-    workIdInput.required = true;
-    loginWorkIdField.style.display = "block";
+    document.getElementById("login-workid").required = isDoctor;
+    loginWorkIdField.style.display = isDoctor ? "block" : "none";
+  }
+  selectUserBtn.addEventListener("click", () => showLogin("user"));
+  selectDoctorBtn.addEventListener("click", () => showLogin("doctor"));
+  document.getElementById("login-back").addEventListener("click", (e) => {
+    e.preventDefault();
+    loginForm.style.display = "none";
+    roleSelection.style.display = "block";
   });
 
   // Show register role selection when "Register here" is clicked
@@ -102,9 +126,8 @@ document.addEventListener("DOMContentLoaded", function () {
     submitBtn.querySelector("span").textContent = "Registering...";
 
     try {
-      const res = await fetch("http://127.0.0.1:5050/register", {
+      const res = await api("/register", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           email, 
           password, 
@@ -115,7 +138,7 @@ document.addEventListener("DOMContentLoaded", function () {
       alert(data.message);
       if (data.status === "success") {
         registerPatientForm.style.display = "none";
-        loginForm.style.display = "block";
+        showLogin("user");
         e.target.reset();
       }
     } catch (error) {
@@ -139,14 +162,14 @@ document.addEventListener("DOMContentLoaded", function () {
     submitBtn.querySelector("span").textContent = "Registering...";
 
     try {
-      const res = await fetch("http://127.0.0.1:5050/register", {
+      const res = await api("/register", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           email, 
           password, 
           role: "doctor",
-          workId
+          workId,
+          inviteCode: document.getElementById("register-doctor-invite").value
         }),
       });
       const data = await res.json();
@@ -156,9 +179,7 @@ document.addEventListener("DOMContentLoaded", function () {
         e.target.reset();
         document.getElementById("register-doctor-form").style.display = "none";
         document.getElementById("login-form").style.display = "block";
-        // Set role to doctor and show work ID field
-        currentRole = "doctor";
-        document.getElementById("login-workid-field").style.display = "block";
+        showLogin("doctor");
       }
     } catch (error) {
       console.error("Registration error:", error);
@@ -176,14 +197,13 @@ document.addEventListener("DOMContentLoaded", function () {
       registerRoleSelection.style.display = "none";
       registerPatientForm.style.display = "none";
       registerDoctorForm.style.display = "none";
-      loginForm.style.display = "block";
+      showLogin(currentRole || "user");
     });
   });
 
   // Fix the login form submission handler
 document.getElementById("login-form-data").addEventListener("submit", async (e) => {
   e.preventDefault();
-  console.log("Login form submitted");
 
   const email = document.getElementById("login-email").value;
   const password = document.getElementById("login-password").value;
@@ -191,15 +211,12 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   // Only get workId if it's a doctor login and the field is visible
   const workId = currentRole === "doctor" ? document.getElementById("login-workid").value : null;
 
-  console.log("Attempting login with:", { email, role: currentRole, hasWorkId: !!workId });
-
   const submitBtn = e.target.querySelector("button[type='submit']");
   submitBtn.disabled = true;
   submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Logging in...';
 
   try {
     // Debug point
-    console.log("About to send login request to backend");
     
     const requestBody = {
       email,
@@ -212,61 +229,23 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
       requestBody.workId = workId;
     }
     
-    console.log("Request payload:", requestBody);
-    
-    const response = await fetch("http://127.0.0.1:5050/login", {
+    const response = await api("/login", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(requestBody),
     });
-
-    console.log("Login response status:", response.status);
     const data = await response.json();
-    console.log("Login response data:", data);
 
     if (data.status === "success") {
       // Store user information
-      currentToken = data.token;
       currentRole = data.role;
       currentEmail = data.email;
       
-      console.log("Login successful for role:", currentRole);
-      
-      // Save token to sessionStorage for persistence
-      sessionStorage.setItem('userToken', currentToken);
-      sessionStorage.setItem('userRole', currentRole);
-      sessionStorage.setItem('userEmail', currentEmail);
+      // Stay logged in between launches
+      localStorage.setItem('userToken', data.token);
+      localStorage.setItem('userRole', currentRole);
+      localStorage.setItem('userEmail', currentEmail);
 
-      // Hide all auth sections
-      roleSelection.style.display = "none";
-      loginForm.style.display = "none";
-      registerRoleSelection.style.display = "none";
-      registerPatientForm.style.display = "none";
-      registerDoctorForm.style.display = "none";
-
-      // Show appropriate dashboard based on role
-      if (currentRole === "user") {
-        console.log("Showing user dashboard");
-        userDashboard.style.display = "block";
-        doctorDashboard.style.display = "none";
-        
-        // Reset form and hide previous results
-        if (predictForm) {
-          predictForm.reset();
-          resultContainer.style.display = "none";
-        }
-        
-        // Load user history
-        loadUserLogs();
-      } else if (currentRole === "doctor") {
-        console.log("Showing doctor dashboard");
-        userDashboard.style.display = "none";
-        doctorDashboard.style.display = "block";
-        loadDoctorData();
-      } else {
-        console.warn("Unknown role:", currentRole);
-        alert("Unknown user role. Please contact support.");
-      }
+      showDashboard();
     } else {
       console.error("Login failed:", data.message);
       alert(data.message || "Login failed");
@@ -280,10 +259,28 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   }
 });
 
+  function showDashboard() {
+    [roleSelection, loginForm, registerRoleSelection, registerPatientForm, registerDoctorForm]
+      .forEach(section => { section.style.display = "none"; });
+    const isDoctor = currentRole === "doctor";
+    userDashboard.style.display = isDoctor ? "none" : "block";
+    doctorDashboard.style.display = isDoctor ? "block" : "none";
+    if (isDoctor) {
+      loadDoctorData();
+    } else {
+      predictForm.reset();
+      resultContainer.style.display = "none";
+      loadUserLogs();
+    }
+  }
+
   // Logout
   function logout() {
-    console.log("Logging out");
-    currentToken = null;
+    if (localStorage.getItem("userToken")) api("/logout", { method: "POST" }).catch(() => {});
+    ["userToken", "userRole", "userEmail"].forEach(key => localStorage.removeItem(key));
+    // Clear health data so the next person on this device cannot see it
+    userLogsContainer.innerHTML = "";
+    recordsList.innerHTML = "";
     currentRole = null;
     currentEmail = null;
     
@@ -313,10 +310,23 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   userLogoutBtn.addEventListener("click", logout);
   doctorLogoutBtn.addEventListener("click", logout);
 
+  document.getElementById("delete-account").addEventListener("click", async () => {
+    if (!confirm("Permanently delete your account and all your records?")) return;
+    try {
+      const res = await api("/account", { method: "DELETE" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message);
+      localStorage.removeItem("userToken");
+      alert(data.message);
+      logout();
+    } catch (error) {
+      alert(error.message || "Could not delete the account. Please try again.");
+    }
+  });
+
   // Predict
   predictForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    console.log("Prediction form submitted");
     
     // Get all form values
     const formData = {
@@ -342,11 +352,9 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
     submitBtn.textContent = "Analyzing...";
 
     try {
-      const res = await fetch("http://127.0.0.1:5050/predict", {
+      const res = await api("/predict", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          token: currentToken,
           ...formData
         }),
       });
@@ -380,18 +388,19 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
 
   async function loadUserLogs() {
     try {
-      console.log("Loading user logs with token:", currentToken);
-      const res = await fetch(`http://127.0.0.1:5050/logs?token=${currentToken}`);
+      const res = await api(`/logs`);
+      if (res.status === 401) return logout();
       const data = await res.json();
 
       if (data.status === "success" && data.logs.length > 0) {
         userLogsContainer.innerHTML = "<h3>Your History</h3>";
         data.logs.forEach(log => {
+          const level = riskLevel(log.prediction);
           userLogsContainer.innerHTML += `
             <div class="log-entry">
               <p><strong>Date:</strong> ${new Date(log.timestamp).toLocaleString()}</p>
-              <p class="${log.prediction === 1 ? 'high-risk' : 'low-risk'}">
-                <strong>Result:</strong> ${log.prediction === 1 ? "High Risk" : "Low Risk"}
+              <p class="${riskClass(level)}">
+                <strong>Result:</strong> ${esc(riskTitle(level))}
               </p>
             </div>
           `;
@@ -405,31 +414,33 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   async function loadDoctorData() {
     try {
       // Load summary stats
-      const summaryRes = await fetch(`http://127.0.0.1:5050/admin-summary?token=${currentToken}`);
+      const summaryRes = await api(`/admin-summary`);
+      if (summaryRes.status === 401) return logout();
       const summaryData = await summaryRes.json();
 
       if (summaryData.status === "success") {
         totalPatientsEl.textContent = summaryData.summary.total_users;
-        highRiskCasesEl.textContent = summaryData.summary.diabetic_cases;
+        highRiskCasesEl.textContent = summaryData.summary.high_risk_cases;
         updateDoctorChart(summaryData.summary);
       }
 
       // Load patient records
-      const recordsRes = await fetch(`http://127.0.0.1:5050/all-records?token=${currentToken}`);
+      const recordsRes = await api(`/all-records`);
       const recordsData = await recordsRes.json();
 
       if (recordsData.status === "success" && recordsData.records.length > 0) {
         recordsList.innerHTML = "";
         recordsData.records.forEach(record => {
+          const level = riskLevel(record.prediction);
           recordsList.innerHTML += `
             <div class="record-item">
-              <p><strong>Patient:</strong> ${record.email}</p>
+              <p><strong>Patient:</strong> ${esc(record.email)}</p>
               <p><strong>Date:</strong> ${new Date(record.timestamp).toLocaleString()}</p>
-              <p class="${record.prediction === 1 ? 'high-risk' : 'low-risk'}">
-                <strong>Risk:</strong> ${record.prediction === 1 ? "High" : "Low"}
+              <p class="${riskClass(level)}">
+                <strong>Risk:</strong> ${esc(riskTitle(level))}
               </p>
-              <p><strong>Glucose:</strong> ${record.glucose} mg/dL</p>
-              <p><strong>BMI:</strong> ${record.bmi}</p>
+              <p><strong>Glucose:</strong> ${esc(record.glucose)} mg/dL</p>
+              <p><strong>BMI:</strong> ${esc(record.bmi)}</p>
             </div>
           `;
         });
@@ -440,13 +451,13 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   }
 
   async function downloadReport(type) {
+    const btn = type === 'csv' ? downloadCSV : downloadPDF;
+    const originalContent = btn.innerHTML;
     try {
-      const btn = type === 'csv' ? downloadCSV : downloadPDF;
-      const originalContent = btn.innerHTML;
       btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Generating...';
       btn.disabled = true;
 
-      const response = await fetch(`http://127.0.0.1:5050/download?token=${currentToken}&type=${type}`);
+      const response = await api(`/download?type=${type}`);
       
       if (!response.ok) {
         const error = await response.json();
@@ -454,6 +465,7 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
       }
 
       const blob = await response.blob();
+      if (isNative) return await shareReport(blob, type);
       const url = window.URL.createObjectURL(blob);
       
       const a = document.createElement('a');
@@ -469,79 +481,24 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
       console.error('Download error:', error);
       alert(`Download failed: ${error.message}`);
     } finally {
-      const btn = type === 'csv' ? downloadCSV : downloadPDF;
       btn.innerHTML = originalContent;
       btn.disabled = false;
     }
   }
 
-  function initCharts() {
-    try {
-      console.log("Initializing charts");
-      
-      // Risk Chart (Donut)
-      const riskCtx = document.getElementById('riskChart')?.getContext('2d');
-      if (riskCtx) {
-        riskChart = new Chart(riskCtx, {
-          type: 'doughnut',
-          data: {
-            labels: ['Low Risk', 'High Risk'],
-            datasets: [{
-              data: [1, 0],
-              backgroundColor: ['#388e3c', '#d32f2f'],
-              borderWidth: 0
-            }]
-          },
-          options: {
-            responsive: true,
-            plugins: {
-              legend: {
-                position: 'bottom'
-              }
-            },
-            cutout: '70%'
-          }
-        });
-      } else {
-        console.warn("Risk chart canvas not found");
-      }
-
-      // Doctor Chart (Donut)
-      const doctorCtx = document.getElementById('doctorChart')?.getContext('2d');
-      if (doctorCtx) {
-        doctorChart = new Chart(doctorCtx, {
-          type: 'doughnut',
-          data: {
-            labels: ['Low Risk', 'High Risk'],
-            datasets: [{
-              data: [1, 0],
-              backgroundColor: ['#388e3c', '#d32f2f'],
-              borderWidth: 0
-            }]
-          },
-          options: {
-            responsive: true,
-            plugins: {
-              legend: {
-                position: 'bottom'
-              },
-              title: {
-                display: true,
-                text: 'Patient Risk Distribution',
-                font: {
-                  size: 16
-                }
-              }
-            },
-            cutout: '60%'
-          }
-        });
-      } else {
-        console.warn("Doctor chart canvas not found");
-      }
-    } catch (error) {
-      console.error("Chart initialization error:", error);
-    }
+  // Android's WebView ignores blob downloads, so hand the file to the share sheet instead.
+  async function shareReport(blob, type) {
+    const { Filesystem, Share } = window.Capacitor.Plugins;
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+    const { uri } = await Filesystem.writeFile({
+      path: `diabetes_records.${type}`, data, directory: "CACHE",
+    });
+    await Share.share({ title: "Diabetes records", files: [uri] });
   }
 
   function updateRiskChart(riskScore, riskLevel) {
@@ -599,13 +556,27 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
 
   function updateDoctorChart(summary) {
     try {
-      if (doctorChart) {
-        doctorChart.data.datasets[0].data = [
-          summary.non_diabetic_cases,
-          summary.diabetic_cases
-        ];
-        doctorChart.update();
-      }
+      // Built only once the dashboard is visible: a chart created while hidden stays blank
+      if (doctorChart) doctorChart.destroy();
+      const ctx = document.getElementById('doctorChart').getContext('2d');
+      doctorChart = new Chart(ctx, {
+        type: 'doughnut',
+        data: {
+          labels: ['Low / Medium Risk', 'High Risk'],
+          datasets: [{
+            data: [summary.other_cases, summary.high_risk_cases],
+            backgroundColor: ['#388e3c', '#d32f2f'],
+            borderWidth: 0
+          }]
+        },
+        options: {
+          cutout: '60%',
+          plugins: {
+            legend: { position: 'bottom' },
+            title: { display: true, text: 'Patient Risk Distribution', font: { size: 16 } }
+          }
+        }
+      });
     } catch (error) {
       console.error("Doctor chart update error:", error);
     }
@@ -614,8 +585,8 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
   function showSuggestion(prediction, suggestion) {
     try {
       suggestionBox.innerHTML = `
-        <h4>${prediction === "very high" || prediction === "high" ? "High Risk Detected" : "Low Risk"}</h4>
-        <p>${suggestion}</p>
+        <h4 class="${riskClass(prediction)}">${esc(riskTitle(prediction))}</h4>
+        <p>${esc(suggestion)}</p>
         ${prediction === "very high" || prediction === "high" ? `
           <ul class="suggestion-list">
             <li><i class="fas fa-utensils"></i> Reduce sugar and refined carbs intake</li>
@@ -624,8 +595,9 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
             <li><i class="fas fa-user-md"></i> Consult your doctor for regular checkups</li>
           </ul>
         ` : `
-          <p>Keep maintaining your healthy lifestyle!</p>
+${prediction === "low" ? "<p>Keep maintaining your healthy lifestyle!</p>" : ""}
         `}
+        <p class="hint-text">This is a screening guide, not a medical diagnosis. Please see a health professional about any concern.</p>
       `;
     } catch (error) {
       console.error("Suggestion display error:", error);
@@ -707,4 +679,12 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
       pregnancyField.style.display = this.value === 'female' ? 'block' : 'none';
     });
   }
+
+  // Stay logged in between launches; an expired session falls back to the welcome screen
+  if (localStorage.getItem("userToken")) {
+    currentRole = localStorage.getItem("userRole");
+    showDashboard();
+  }
+
+  if (!isNative && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 });
