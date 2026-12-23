@@ -5,11 +5,12 @@ services:
     plan: free
     rootDir: Disease-Prediction-AI/backend
     buildCommand: pip install -r requirements.txt
-    # One worker: rate-limit counters are held in memory.
-    startCommand: gunicorn app:app --workers 1 --threads 8 --bind 0.0.0.0:$PORT
+    startCommand: gunicorn app:app --workers 2 --threads 8 --bind 0.0.0.0:$PORT
     healthCheckPath: /health
     envVars:
       - key: MONGODB_URI
         sync: false
-      - key: DOCTOR_INVITE_CODE
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
         generateValue: true

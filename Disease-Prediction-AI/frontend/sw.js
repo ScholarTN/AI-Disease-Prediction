@@ -1,4 +1,4 @@
-const CACHE_NAME = 'health-ai-v2';
+const CACHE_NAME = 'health-ai-v3';
 const ASSETS = [
   './', 'index.html', 'style.css', 'config.js', 'app.js', 'manifest.json',
   'icons/icon-192.png', 'icons/icon-512.png', 'vendor/chart.umd.js',

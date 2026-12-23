@@ -764,3 +764,42 @@ h1 {
   .input-group input, .input-group select { font-size: 16px; min-height: 46px; }
   .record-item { overflow-wrap: anywhere; }
 }
+
+.search-row {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.search-row input {
+  flex: 2;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 16px;
+}
+
+.search-row button {
+  flex: 1;
+  margin-top: 0;
+}
+
+.doctor-id {
+  font-family: monospace;
+  font-size: 1.1rem;
+  user-select: all;
+}
+
+#doctor-list {
+  margin-top: 1.5rem;
+}
+
+#admin-message {
+  text-align: center;
+  font-weight: 500;
+}
+
+[hidden] {
+  display: none !important;
+}

@@ -1,8 +1,13 @@
 from fpdf import FPDF
 
 
-def generate_pdf(records):
+def generate_pdf(records, total):
     pdf = FPDF()
+    if total > len(records):
+        pdf.add_page()
+        pdf.set_font("Helvetica", size=12)
+        pdf.multi_cell(0, 9, f"This PDF shows the newest {len(records)} of {total} records. "
+                             "Download the CSV for all of them.")
     for record in records:
         pdf.add_page()
         pdf.set_font("Helvetica", size=14)

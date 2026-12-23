@@ -9,12 +9,11 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from io import StringIO
 
-import click
 from flask import Flask, g, jsonify, make_response, request
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from pymongo import MongoClient
+from pymongo import DESCENDING, MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -24,6 +23,11 @@ from suggestions import generate_suggestion
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "frontend")
 SESSION_DAYS = 7
+ADMIN_SESSION_HOURS = 12
+MIN_ADMIN_PASSWORD_LENGTH = 16
+PAGE_SIZE = 25
+PDF_LIMIT = 500
+DOCTOR_ID_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no look-alikes such as 0/O or 1/I/L
 MIN_PASSWORD_LENGTH = 8
 HIGH_RISK = ["high", "very high"]
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
@@ -34,22 +38,45 @@ DEFAULT_ORIGINS = "https://localhost,capacitor://localhost,http://127.0.0.1:5051
 app = Flask(__name__, static_folder=FRONTEND_DIR, static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 CORS(app, origins=os.environ.get("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(","))
-limiter = Limiter(get_remote_address, app=app, storage_uri="memory://")
 
 mongo_uri = os.environ.get("MONGODB_URI")
 if not mongo_uri:
     raise RuntimeError("Set the MONGODB_URI environment variable (see .env.example)")
+
+
+def client_ip():
+    # Render's edge sets this header itself, so visitors cannot forge it there.
+    # Elsewhere it is ignored because nothing guarantees who set it.
+    forwarded = request.headers.get("CF-Connecting-IP") if os.environ.get("RENDER") else None
+    return forwarded or get_remote_address()
+
+
+# Counters live in MongoDB so that every worker and server shares them.
+limiter = Limiter(client_ip, app=app, default_limits=["300 per minute"],
+                  storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", mongo_uri),
+                  in_memory_fallback_enabled=True)
+
 db = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)[os.environ.get("MONGODB_DB", "Diabetes_App")]
 users_collection = db["users"]
 predictions_collection = db["predictions"]
 sessions_collection = db["sessions"]
+# Doctors the owner has approved. Nobody else can sign up or log in as a doctor.
+doctors_collection = db["doctors"]
 
-try:
-    sessions_collection.create_index("expires_at", expireAfterSeconds=0)
-    sessions_collection.create_index("token_hash")
-    users_collection.create_index("email", unique=True)
-except PyMongoError as e:
-    app.logger.warning("Could not create indexes: %s", e)
+for collection, keys, options in (
+    (sessions_collection, "expires_at", {"expireAfterSeconds": 0}),
+    (sessions_collection, "token_hash", {}),
+    (users_collection, "email", {"unique": True}),
+    (doctors_collection, "email", {"unique": True}),
+    (doctors_collection, "doctor_id", {"unique": True}),
+    (predictions_collection, [("email", 1), ("timestamp", DESCENDING)], {}),
+    (predictions_collection, [("timestamp", DESCENDING), ("_id", DESCENDING)], {}),
+    (predictions_collection, "prediction", {}),
+):
+    try:
+        collection.create_index(keys, **options)
+    except PyMongoError as e:
+        app.logger.warning("Could not create index on %s: %s", collection.name, e)
 
 
 class ApiError(Exception):
@@ -129,21 +156,57 @@ def find_user(email):
     return users_collection.find_one({"email": {"$in": [email, email.lower()]}})
 
 
-def require_auth(role=None):
+def normalize_doctor_id(value):
+    return value.strip().upper()
+
+
+def new_doctor_id():
+    return "DR-" + "".join(secrets.choice(DOCTOR_ID_ALPHABET) for _ in range(8))
+
+
+def admin_credentials():
+    """The owner's login comes from the server settings, never from the database."""
+    email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    password = os.environ.get("ADMIN_PASSWORD", "")
+    if not email or len(password) < MIN_ADMIN_PASSWORD_LENGTH:
+        return None, None
+    return email, password
+
+
+def start_session(email, role, lifetime, **extra):
+    token = secrets.token_urlsafe(32)
+    sessions_collection.insert_one({"token_hash": hash_token(token), "email": email, "role": role,
+                                    "expires_at": now() + lifetime, **extra})
+    return token
+
+
+def session_user(session):
+    """Return the account behind a session, or None if it may no longer be used."""
+    if session["role"] == "admin":
+        email, password = admin_credentials()
+        # Changing ADMIN_PASSWORD ends every existing admin session.
+        valid = password and hmac.compare_digest(session["password_hash"], hash_token(password))
+        return {"email": email, "role": "admin"} if valid else None
+    user = users_collection.find_one({"email": session["email"], "role": session["role"]})
+    if user and user["role"] == "doctor" and not doctors_collection.find_one(
+            {"email": user["email"].lower(), "active": True, "registered": True}):
+        return None
+    return user
+
+
+def require_auth(*roles):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             header = request.headers.get("Authorization", "")
             token = header[7:] if header.startswith("Bearer ") else ""
             session = token and sessions_collection.find_one(
-                {"token_hash": hash_token(token), "expires_at": {"$gt": now()}})
-            user = session and users_collection.find_one({"email": session["email"]})
+                {"token_hash": hash_token(token), "expires_at": {"$gt": now()}, "role": {"$exists": True}})
+            user = session_user(session) if session else None
             if not user:
                 raise ApiError("Please log in again", 401)
-            if role and user["role"] != role:
+            if roles and user["role"] not in roles:
                 raise ApiError("Unauthorized", 403)
-            if user["role"] == "doctor" and not user.get("verified"):
-                raise ApiError("This doctor account has not been verified", 403)
             g.user, g.token_hash = user, session["token_hash"]
             return fn(*args, **kwargs)
         return wrapper
@@ -155,7 +218,13 @@ def index():
     return app.send_static_file("index.html")
 
 
+@app.get("/admin")
+def admin_page():
+    return app.send_static_file("admin.html")
+
+
 @app.get("/health")
+@limiter.exempt
 def health():
     return jsonify({"status": "ok"})
 
@@ -175,28 +244,39 @@ def register():
     if role not in ("user", "doctor"):
         raise ApiError("Invalid role")
 
-    user = {"email": email, "role": role, "created_at": now()}
+    existing = find_user(email)
+    account = {"email": email, "role": role, "created_at": now(),
+               "password": generate_password_hash(password)}
     if role == "doctor":
-        # Doctors can read every patient's records, so sign-up needs a code from the owner.
-        expected = os.environ.get("DOCTOR_INVITE_CODE", "")
-        invite = text(data, "inviteCode")
-        if not expected or not hmac.compare_digest(invite.encode(), expected.encode()):
-            raise ApiError("Invalid doctor invite code", 403)
-        work_id = text(data, "workId").strip()
-        if not work_id:
-            raise ApiError("Work ID is required for doctors")
-        if users_collection.find_one({"work_id": work_id}):
-            raise ApiError("Work ID already registered")
-        user.update(work_id=work_id, verified=True)
-
-    if find_user(email):
-        raise ApiError("User already exists")
-    user["password"] = generate_password_hash(password)
-    try:
-        users_collection.insert_one(user)
-    except DuplicateKeyError:
-        raise ApiError("User already exists")
+        register_doctor(account, existing, normalize_doctor_id(text(data, "doctorId")))
+    else:
+        if existing:
+            raise ApiError("User already exists")
+        if doctors_collection.find_one({"email": email}):
+            raise ApiError("This email is reserved for a doctor. Please use the Doctor Portal.")
+        try:
+            users_collection.insert_one(account)
+        except DuplicateKeyError:
+            raise ApiError("User already exists")
     return jsonify({"status": "success", "message": "User registered successfully"})
+
+
+def register_doctor(account, existing, doctor_id):
+    refused = ApiError("These details do not match an approved doctor. Please contact the administrator.", 403)
+    if existing and existing["role"] != "doctor":
+        raise refused
+    # Claimed in one step, so an ID can only ever be used once.
+    match = {"email": account["email"], "doctor_id": doctor_id, "active": True}
+    if not doctors_collection.find_one_and_update({**match, "registered": False}, {"$set": {"registered": True}}):
+        raise refused
+    try:
+        if existing:  # signing up again after the owner issued a new ID
+            users_collection.replace_one({"_id": existing["_id"]}, account)
+        else:
+            users_collection.insert_one(account)
+    except PyMongoError:
+        doctors_collection.update_one(match, {"$set": {"registered": False}})
+        raise
 
 
 def login_key():
@@ -210,28 +290,100 @@ def login_key():
 def login():
     data = json_body()
     user = find_user(text(data, "email").strip())
-    # One message for every failure, so the form does not reveal who has an account.
-    if not user or not check_password_hash(user["password"], text(data, "password")):
-        raise ApiError("Incorrect email or password", 401)
-    if text(data, "role") == "doctor" and user["role"] != "doctor":
-        raise ApiError("Please use the patient portal", 403)
-    if user["role"] == "doctor":
-        if not user.get("verified"):
-            raise ApiError("This doctor account has not been verified", 403)
-        if text(data, "workId").strip() != user.get("work_id"):
-            raise ApiError("Please log in through the doctor portal with your work ID", 401)
+    valid = user and check_password_hash(user["password"], text(data, "password"))
+    if valid and user["role"] == "doctor":
+        # Email, password and doctor ID must all match an approved doctor.
+        valid = text(data, "role") == "doctor" and doctors_collection.find_one({
+            "email": user["email"].lower(), "doctor_id": normalize_doctor_id(text(data, "doctorId")),
+            "active": True, "registered": True})
+    elif valid:
+        valid = text(data, "role") != "doctor"
+    # One message for every failure, so the form does not reveal which part was wrong.
+    if not valid:
+        raise ApiError("Those details are not correct. Doctors must use the Doctor Portal and "
+                       "their doctor ID.", 401)
 
-    token = secrets.token_urlsafe(32)
-    sessions_collection.insert_one({
-        "token_hash": hash_token(token),
-        "email": user["email"],
-        "expires_at": now() + timedelta(days=SESSION_DAYS),
-    })
+    token = start_session(user["email"], user["role"], timedelta(days=SESSION_DAYS))
     # Older versions stored a permanent plain-text token on the user; drop it.
     users_collection.update_one(
         {"_id": user["_id"]}, {"$set": {"last_login": now()}, "$unset": {"token": ""}})
     return jsonify({"status": "success", "token": token, "role": user["role"],
                     "email": user["email"], "message": "Login successful"})
+
+
+@app.post("/admin/login")
+@limiter.limit("10 per 15 minutes")
+def admin_login():
+    data = json_body()
+    email, password = admin_credentials()
+    if not email:
+        raise ApiError(f"Admin access is not set up. Set ADMIN_EMAIL and an ADMIN_PASSWORD of at least "
+                       f"{MIN_ADMIN_PASSWORD_LENGTH} characters on the server.", 503)
+    email_ok = hmac.compare_digest(text(data, "email").strip().lower().encode(), email.encode())
+    password_ok = hmac.compare_digest(text(data, "password").encode(), password.encode())
+    if not (email_ok and password_ok):
+        raise ApiError("Incorrect email or password", 401)
+    token = start_session(email, "admin", timedelta(hours=ADMIN_SESSION_HOURS),
+                          password_hash=hash_token(password))
+    return jsonify({"status": "success", "token": token})
+
+
+@app.get("/admin/doctors")
+@require_auth("admin")
+def list_doctors():
+    doctors = list(doctors_collection.find({}, {"_id": 0}).sort("name", 1))
+    logins = {u["email"].lower(): u.get("last_login") for u in users_collection.find({"role": "doctor"})}
+    for doctor in doctors:
+        doctor["last_login"] = logins.get(doctor["email"]) if doctor["registered"] else None
+    return jsonify({"status": "success", "doctors": doctors})
+
+
+@app.post("/admin/doctors")
+@require_auth("admin")
+def add_doctor():
+    data = json_body()
+    name = text(data, "name").strip()
+    email = text(data, "email").strip().lower()
+    if not name:
+        raise ApiError("Please enter the doctor's name")
+    if not EMAIL_RE.match(email):
+        raise ApiError("Please enter a valid email address")
+    existing = find_user(email)
+    if existing and existing["role"] != "doctor":
+        raise ApiError("That email already has a patient account. Use a different one for the doctor.")
+    doctor = {"name": name, "email": email, "doctor_id": new_doctor_id(), "active": True,
+              "registered": False, "created_at": now()}
+    try:
+        doctors_collection.insert_one(doctor)
+    except DuplicateKeyError:
+        raise ApiError("That doctor is already on your list")
+    doctor.pop("_id")
+    return jsonify({"status": "success", "doctor": doctor}), 201
+
+
+def change_doctor(changes):
+    email = text(json_body(), "email").strip().lower()
+    doctor = doctors_collection.find_one_and_update(
+        {"email": email}, {"$set": changes}, {"_id": 0}, return_document=ReturnDocument.AFTER)
+    if not doctor:
+        raise ApiError("Doctor not found", 404)
+    user = find_user(email)
+    if user:
+        sessions_collection.delete_many({"email": user["email"], "role": "doctor"})
+    return jsonify({"status": "success", "doctor": doctor})
+
+
+@app.post("/admin/doctors/block")
+@require_auth("admin")
+def block_doctor():
+    return change_doctor({"active": False})
+
+
+@app.post("/admin/doctors/new-id")
+@require_auth("admin")
+def reissue_doctor():
+    """Give a fresh ID. The doctor signs up again with it, which also resets a lost password."""
+    return change_doctor({"doctor_id": new_doctor_id(), "active": True, "registered": False})
 
 
 @app.post("/logout")
@@ -242,7 +394,7 @@ def logout():
 
 
 @app.delete("/account")
-@require_auth()
+@require_auth("user")
 def delete_account():
     email = g.user["email"]
     predictions_collection.delete_many({"email": email})
@@ -317,7 +469,7 @@ def predict():
 
 
 @app.get("/logs")
-@require_auth()
+@require_auth("user")
 def logs():
     found = predictions_collection.find({"email": g.user["email"]}, {"_id": 0, "email": 0})
     return jsonify({"status": "success", "logs": list(found.sort("timestamp", -1).limit(10))})
@@ -326,8 +478,18 @@ def logs():
 @app.get("/all-records")
 @require_auth("doctor")
 def all_records():
-    found = predictions_collection.find({}, {"_id": 0})
-    return jsonify({"status": "success", "records": list(found.sort("timestamp", -1).limit(50))})
+    page = request.args.get("page", 1, type=int)
+    if not 1 <= page <= 10000:
+        raise ApiError("Invalid page")
+    search = request.args.get("q", "").strip()[:200]
+    # Matching from the start of the email lets MongoDB use its index.
+    query = {"$or": [{"email": {"$regex": "^" + re.escape(q)}} for q in {search, search.lower()}]} if search else {}
+    # One extra row tells us whether there is another page.
+    found = list(predictions_collection.find(query).sort([("timestamp", DESCENDING), ("_id", DESCENDING)])
+                 .skip((page - 1) * PAGE_SIZE).limit(PAGE_SIZE + 1))
+    for record in found:
+        record.pop("_id")
+    return jsonify({"status": "success", "records": found[:PAGE_SIZE], "has_more": len(found) > PAGE_SIZE})
 
 
 @app.get("/admin-summary")
@@ -364,8 +526,12 @@ def download():
 
     fields = ["email", "age", "gender", "bmi", "glucose", "blood_pressure", "family_history",
               "prediction", "risk_score", "suggestion", "timestamp"]
+    total = predictions_collection.count_documents({})
+    records = predictions_collection.find({}, {"_id": 0}).sort("timestamp", -1)
+    if report_type == "pdf":
+        records = records.limit(PDF_LIMIT)  # one page each; the CSV has everything
     rows = []
-    for record in predictions_collection.find({}, {"_id": 0}).sort("timestamp", -1):
+    for record in records:
         row = {f: record.get(f, "") for f in fields}
         row["family_history"] = "Yes" if row["family_history"] else "No"
         row["prediction"] = risk_label(row["prediction"])
@@ -376,7 +542,7 @@ def download():
         raise ApiError("No records found", 404)
 
     if report_type == "pdf":
-        response = make_response(generate_pdf(rows))
+        response = make_response(generate_pdf(rows, total))
         response.headers["Content-Type"] = "application/pdf"
     else:
         output = StringIO()
@@ -387,14 +553,6 @@ def download():
         response.headers["Content-Type"] = "text/csv; charset=utf-8"
     response.headers["Content-Disposition"] = f"attachment; filename=diabetes_records.{report_type}"
     return response
-
-
-@app.cli.command("verify-doctor")
-@click.argument("email")
-def verify_doctor(email):
-    """Approve a doctor account that was created before invite codes existed."""
-    result = users_collection.update_one({"email": email, "role": "doctor"}, {"$set": {"verified": True}})
-    click.echo("Verified" if result.matched_count else "No doctor account with that email")
 
 
 if __name__ == "__main__":

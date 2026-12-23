@@ -12,7 +12,7 @@ It is a screening guide, not a medical device or a diagnosis.
 ```bash
 cd Disease-Prediction-AI/backend
 pip install -r requirements.txt
-export MONGODB_URI='mongodb+srv://...' DOCTOR_INVITE_CODE='choose-a-long-code'
+export MONGODB_URI='mongodb+srv://...' ADMIN_EMAIL='you@example.com' ADMIN_PASSWORD='at-least-16-characters'
 python app.py   # open http://127.0.0.1:5050
 ```
 
@@ -20,12 +20,22 @@ Tests: `pip install -r requirements-dev.txt && python -m pytest`
 
 ## Deploy (Render)
 
-1. In MongoDB Atlas, set a **new** database password. The old one was published in this repository's history.
-2. In Render choose New > Blueprint, pick this repository, and enter `MONGODB_URI`.
-3. Open the `https://....onrender.com` address. `DOCTOR_INVITE_CODE` is generated for you under Environment.
+1. In MongoDB Atlas, set a **new** database password (the old one was public) and allow Render under Network Access.
+2. In Render choose New > Blueprint, pick this repository, and enter `MONGODB_URI` and `ADMIN_EMAIL`.
+3. Render generates `ADMIN_PASSWORD`; read it under the service's Environment tab.
 
-Doctor accounts created before invite codes existed are locked until approved:
-`flask verify-doctor EMAIL`, run in `backend` with `MONGODB_URI` set.
+## Doctors
+
+Only doctors on your approved list can sign up or log in. Everyone else registers as a patient.
+
+1. Open `/admin` on your site and log in with `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
+2. Add the doctor's name and email. The system creates their doctor ID; send it to them privately.
+3. The doctor registers once in the Doctor Portal with that email, that ID and a password they choose.
+   Every login needs all three to match.
+
+**Block** ends a doctor's access immediately. **New ID** replaces the ID and makes the doctor sign up again,
+which is also how to handle a forgotten password. Doctor accounts from before this list existed do not work
+until you add them.
 
 ## Phone app
 

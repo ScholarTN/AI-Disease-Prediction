@@ -168,8 +168,7 @@ document.addEventListener("DOMContentLoaded", function () {
           email, 
           password, 
           role: "doctor",
-          workId,
-          inviteCode: document.getElementById("register-doctor-invite").value
+          doctorId: workId
         }),
       });
       const data = await res.json();
@@ -226,7 +225,7 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
     
     // Only add workId for doctor role
     if (currentRole === "doctor") {
-      requestBody.workId = workId;
+      requestBody.doctorId = workId;
     }
     
     const response = await api("/login", {
@@ -281,6 +280,7 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
     // Clear health data so the next person on this device cannot see it
     userLogsContainer.innerHTML = "";
     recordsList.innerHTML = "";
+    searchInput.value = "";
     currentRole = null;
     currentEmail = null;
     
@@ -411,7 +411,47 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
     }
   }
 
+  let recordsPage = 1;
+  const loadMoreBtn = document.getElementById("load-more");
+  const searchInput = document.getElementById("record-search");
+  loadMoreBtn.addEventListener("click", () => loadRecords(recordsPage + 1));
+  document.getElementById("record-search-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    loadRecords(1);
+  });
+
+  async function loadRecords(page) {
+    try {
+      const query = new URLSearchParams({ page, q: searchInput.value });
+      const res = await api(`/all-records?${query}`);
+      if (res.status === 401) return logout();
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message);
+
+      recordsPage = page;
+      loadMoreBtn.style.display = data.has_more ? "block" : "none";
+      if (page === 1) recordsList.innerHTML = data.records.length ? "" : "<p>No records found.</p>";
+      recordsList.insertAdjacentHTML("beforeend", data.records.map(record => {
+        const level = riskLevel(record.prediction);
+        return `
+            <div class="record-item">
+              <p><strong>Patient:</strong> ${esc(record.email)}</p>
+              <p><strong>Date:</strong> ${new Date(record.timestamp).toLocaleString()}</p>
+              <p class="${riskClass(level)}">
+                <strong>Risk:</strong> ${esc(riskTitle(level))}
+              </p>
+              <p><strong>Glucose:</strong> ${esc(record.glucose)} mg/dL</p>
+              <p><strong>BMI:</strong> ${esc(record.bmi)}</p>
+            </div>`;
+      }).join(""));
+    } catch (error) {
+      console.error("Failed to load records:", error);
+      alert("Could not load patient records. Please try again.");
+    }
+  }
+
   async function loadDoctorData() {
+    loadRecords(1);
     try {
       // Load summary stats
       const summaryRes = await api(`/admin-summary`);
@@ -422,28 +462,6 @@ document.getElementById("login-form-data").addEventListener("submit", async (e) 
         totalPatientsEl.textContent = summaryData.summary.total_users;
         highRiskCasesEl.textContent = summaryData.summary.high_risk_cases;
         updateDoctorChart(summaryData.summary);
-      }
-
-      // Load patient records
-      const recordsRes = await api(`/all-records`);
-      const recordsData = await recordsRes.json();
-
-      if (recordsData.status === "success" && recordsData.records.length > 0) {
-        recordsList.innerHTML = "";
-        recordsData.records.forEach(record => {
-          const level = riskLevel(record.prediction);
-          recordsList.innerHTML += `
-            <div class="record-item">
-              <p><strong>Patient:</strong> ${esc(record.email)}</p>
-              <p><strong>Date:</strong> ${new Date(record.timestamp).toLocaleString()}</p>
-              <p class="${riskClass(level)}">
-                <strong>Risk:</strong> ${esc(riskTitle(level))}
-              </p>
-              <p><strong>Glucose:</strong> ${esc(record.glucose)} mg/dL</p>
-              <p><strong>BMI:</strong> ${esc(record.bmi)}</p>
-            </div>
-          `;
-        });
       }
     } catch (error) {
       console.error("Failed to load doctor data:", error);
